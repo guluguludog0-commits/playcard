@@ -1,0 +1,10 @@
+# Build output
+build/
+
+# Downloaded by build.sh (ungive/mediaremote-adapter)
+vendor/
+
+# Local code-signing keychain with a PRIVATE KEY — never commit
+signing/
+
+.DS_Store
