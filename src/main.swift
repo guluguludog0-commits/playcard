@@ -309,6 +309,15 @@ final class NetEaseMenu {
             let other = play ? ["暂停", "Pause"] : ["播放", "Play"]
             var items = self.scan()
             var ok = self.press(self.find(items, want, parent: ["控制", "Controls"]))
+            // Right after a pause/play NetEase takes ~1 s to relabel its menu item;
+            // give it time before treating the menu as out of sync.
+            var waited = 0.0
+            while !ok, waited < 1.5 {
+                Thread.sleep(forTimeInterval: 0.15)
+                waited += 0.15
+                items = self.scan()
+                if let item = self.find(items, want, parent: ["控制", "Controls"]) { ok = self.press(item) }
+            }
             if !ok, self.press(self.find(items, other, parent: ["控制", "Controls"])) {
                 for _ in 0..<6 {
                     Thread.sleep(forTimeInterval: 0.25)
@@ -727,7 +736,12 @@ final class NowPlaying: ObservableObject {
         // first and then swap in the full-size cover from NetEase once it loads.
         let tk = "\(newTitle ?? "")|\(artist ?? "")|\(album ?? "")"
         if tk != trackKey {
+            let titleChanged = tk.split(separator: "|", omittingEmptySubsequences: false).first
+                != trackKey.split(separator: "|", omittingEmptySubsequences: false).first
             trackKey = tk
+            // New song: don't keep showing the previous cover while the new one loads.
+            // (artworkKey stays, so the old thumbnail isn't re-applied either.)
+            if titleChanged { artwork = nil; hdKey = "" }
             if let t = newTitle { loadHDCover(title: t, artist: artist, album: album, duration: duration, key: tk) }
         }
         if hdKey != tk {
@@ -1212,6 +1226,21 @@ final class DockHover {
         self.list = list
     }
 
+    /// NetEase's Dock icon frame (Cocoa coordinates), whether or not it's hovered.
+    func netEaseIconFrame() -> CGRect? {
+        if list == nil { attach() }
+        for item in (list.flatMap { attr($0, kAXChildrenAttribute) as? [AXUIElement] } ?? []) {
+            guard let url = attr(item, kAXURLAttribute) as? URL, Bundle(url: url)?.bundleIdentifier == NetEaseMenu.bundleID,
+                  let posV = attr(item, kAXPositionAttribute), let sizeV = attr(item, kAXSizeAttribute) else { continue }
+            var p = CGPoint.zero, s = CGSize.zero
+            AXValueGetValue(posV as! AXValue, .cgPoint, &p)
+            AXValueGetValue(sizeV as! AXValue, .cgSize, &s)
+            let h = NSScreen.screens.first?.frame.height ?? 0
+            return CGRect(x: p.x, y: h - p.y - s.height, width: s.width, height: s.height)
+        }
+        return nil
+    }
+
     func debugDump() {
         var out = "# dock  attached=\(observer != nil)\n"
         for item in (list.flatMap { attr($0, kAXChildrenAttribute) as? [AXUIElement] } ?? []) {
@@ -1365,6 +1394,9 @@ final class DockPopupController {
         tracker = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.track() }
     }
 
+    var frame: NSRect { panel.frame }
+    var isVisible: Bool { panel.isVisible }
+
     func hide() {
         showWork?.cancel()
         tracker?.invalidate()
@@ -1476,6 +1508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case "like": self.toggleLike()
                 case "popup": self.dockPopup.hover(CGRect(x: 600, y: 4, width: 60, height: 60))
                 case "dock": self.dockHover.debugDump()
+                case "demo": self.runDemo()
                 case let x where x.hasPrefix("seek"): self.seek(to: Double(x.dropFirst(4)) ?? 0)
                 default: break
                 }
@@ -1945,6 +1978,178 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
+}
+
+
+// MARK: - Scripted demo (for recording the README video)
+//
+// `tap:demo` (debug channel): hides other apps, parks the card next to the Dock,
+// writes the region to record into ~/Library/Logs/PlayCard/demo-region.txt, then
+// moves the real pointer over the controls and the Dock icon while pressing them.
+// Afterwards it restores windows, card position, play mode and any like it added.
+
+extension AppDelegate {
+    private func cg(_ cocoa: NSPoint) -> CGPoint {
+        CGPoint(x: cocoa.x, y: (NSScreen.screens.first?.frame.height ?? 0) - cocoa.y)
+    }
+
+    /// A point given as offset from a window's top-left corner, in CG (top-left) coords.
+    private func point(in frame: NSRect, _ dx: CGFloat, _ dy: CGFloat) -> CGPoint {
+        cg(NSPoint(x: frame.minX + dx, y: frame.maxY - dy))
+    }
+
+    /// Smoothly move the real pointer (posts mouseMoved, so the Dock reacts).
+    private func glide(to p: CGPoint, duration: Double = 0.6) {
+        let start = CGEvent(source: nil)?.location ?? p
+        let steps = max(8, Int(duration * 60))
+        for i in 1...steps {
+            let t = Double(i) / Double(steps)
+            let e = t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2   // ease in-out
+            let q = CGPoint(x: start.x + (p.x - start.x) * e, y: start.y + (p.y - start.y) * e)
+            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: q, mouseButton: .left)?.post(tap: .cghidEventTap)
+            Thread.sleep(forTimeInterval: duration / Double(steps))
+        }
+    }
+
+    private func onMain(_ f: @escaping () -> Void) { DispatchQueue.main.sync(execute: f) }
+
+    func runDemo() {
+        guard let icon = dockHover.netEaseIconFrame() else {
+            np.showToast("程序坞里没有网易云图标，无法演示"); return
+        }
+        let savedOrigin = panel.frame.origin
+        let savedMode = Pref.mode
+        let windowPIDs = Set(((CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? [])
+            .filter { ($0[kCGWindowLayer as String] as? Int) == 0 }
+            .compactMap { $0[kCGWindowOwnerPID as String] as? pid_t })
+        let visibleApps = NSWorkspace.shared.runningApplications.filter {
+            !$0.isHidden && $0 != NSRunningApplication.current
+                && ($0.activationPolicy == .regular || windowPIDs.contains($0.processIdentifier))
+        }
+        for app in visibleApps { app.hide() }
+        var log = "demo start \(Date())\nhid: \(visibleApps.compactMap { $0.localizedName })\n"
+        panel.level = .floating                     // make sure nothing covers the card
+
+        // Park the card left of the NetEase icon, just above the Dock.
+        let cardOrigin = NSPoint(x: icon.midX - popupSize.width / 2 - 24 - cardSize.width, y: icon.maxY + 36)
+        panel.setFrameOrigin(cardOrigin)
+        panel.orderFrontRegardless()
+        let card = panel.frame
+        let popupTop = icon.maxY + 10 + popupSize.height
+        let regionCocoa = NSRect(x: card.minX - 28, y: icon.minY - 6,
+                                 width: (icon.midX + popupSize.width / 2 + 110) - (card.minX - 28),
+                                 height: max(card.maxY, popupTop) + 26 - (icon.minY - 6))
+        let r = CGRect(origin: cg(NSPoint(x: regionCocoa.minX, y: regionCocoa.maxY)), size: regionCocoa.size)
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/PlayCard")
+        try? "\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height))"
+            .write(to: dir.appendingPathComponent("demo-region.txt"), atomically: true, encoding: .utf8)
+
+        if !np.playing { transport(.playPause, forceNetEase: true) }
+
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            var likedTitle: String?
+            var reHidden: [NSRunningApplication] = []
+            func note(_ s: String) { log += s + "\n"; try? log.write(to: dir.appendingPathComponent("demo-log.txt"), atomically: true, encoding: .utf8) }
+            glide(to: point(in: card, 230, 30), duration: 0.3)   // rest over the title
+            // Some apps (Finder) bring windows back right after hiding; sweep again.
+            for _ in 0..<3 {
+                Thread.sleep(forTimeInterval: 0.6)
+                onMain {
+                    let pids = Set(((CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? [])
+                        .filter { ($0[kCGWindowLayer as String] as? Int) == 0 }
+                        .compactMap { $0[kCGWindowOwnerPID as String] as? pid_t })
+                    for pid in pids where pid != getpid() {
+                        if let app = NSRunningApplication(processIdentifier: pid), !app.isHidden { app.hide(); reHidden.append(app); note("re-hid \(app.localizedName ?? "?")") }
+                    }
+                }
+            }
+            Thread.sleep(forTimeInterval: 1.7)                     // recorder starts meanwhile
+
+            // Card: next track
+            glide(to: point(in: card, 264, 101)); Thread.sleep(forTimeInterval: 0.3)
+            onMain { self.transport(.next) }
+            Thread.sleep(forTimeInterval: 2.2)
+            // Card: like
+            glide(to: point(in: card, 321, 101)); Thread.sleep(forTimeInterval: 0.3)
+            onMain {
+                note("like step: title=\(self.np.title ?? "nil") liked=\(String(describing: self.np.liked))")
+                if self.np.liked != true { likedTitle = self.np.title; self.toggleLike() }
+            }
+            onMain { if likedTitle == nil { self.toggleLike() } }          // already liked: unlike…
+            if likedTitle == nil {
+                Thread.sleep(forTimeInterval: 0.9)
+                onMain { self.toggleLike() }                                // …and like again
+            }
+            Thread.sleep(forTimeInterval: 1.8)
+            // Card: cycle the four play modes (ends where it started)
+            glide(to: point(in: card, 123, 101)); Thread.sleep(forTimeInterval: 0.3)
+            for _ in 0..<4 { onMain { self.cycleMode() }; Thread.sleep(forTimeInterval: 1.1) }
+            // Card: drag the progress bar
+            glide(to: point(in: card, 150, 74.5)); Thread.sleep(forTimeInterval: 0.2)
+            glide(to: point(in: card, 260, 74.5), duration: 0.8)
+            onMain { self.seek(to: self.np.duration * 0.6) }
+            Thread.sleep(forTimeInterval: 1.4)
+            // Card: pause, then play
+            glide(to: point(in: card, 222, 101)); Thread.sleep(forTimeInterval: 0.3)
+            onMain { self.transport(.playPause) }
+            Thread.sleep(forTimeInterval: 1.4)
+            onMain { self.transport(.playPause) }
+            Thread.sleep(forTimeInterval: 1.2)
+            // Dock: hover NetEase -> mini player. Icons can shift (magnification,
+            // running indicators), so re-locate the icon while approaching it.
+            glide(to: cg(NSPoint(x: icon.midX, y: icon.midY)), duration: 0.9)
+            for _ in 0..<5 {
+                var f: CGRect?
+                var shown = false
+                onMain { f = self.dockHover.netEaseIconFrame(); shown = self.dockPopup.isVisible }
+                if shown { break }
+                if let f { glide(to: cg(NSPoint(x: f.midX, y: f.midY)), duration: 0.25) }
+                Thread.sleep(forTimeInterval: 0.45)
+            }
+            var shownNow = false
+            onMain { shownNow = self.dockPopup.isVisible }
+            note("dock popup shown: \(shownNow)")
+            Thread.sleep(forTimeInterval: 0.9)
+            var popup = NSRect.zero
+            onMain { popup = self.dockPopup.frame }
+            glide(to: point(in: popup, 110.5, 216.5), duration: 0.7); Thread.sleep(forTimeInterval: 0.3)
+            onMain { self.transport(.next, forceNetEase: true) }
+            Thread.sleep(forTimeInterval: 2.0)
+            glide(to: point(in: popup, 91, 115), duration: 0.5)   // admire the cover
+            Thread.sleep(forTimeInterval: 1.5)
+            glide(to: point(in: card, 230, 30), duration: 0.8)    // leave -> popup hides
+            Thread.sleep(forTimeInterval: 2.5)
+
+            // Restore
+            onMain {
+                self.applyLevel()
+                self.panel.setFrameOrigin(savedOrigin)
+                Pref.origin = savedOrigin
+                if let m = savedMode, Pref.mode != m { self.setMode(m) }
+                for app in visibleApps + reHidden { app.unhide() }
+            }
+            if let t = likedTitle {
+                // Walk back to the track we liked and undo it.
+                for _ in 0..<4 {
+                    var current: String?
+                    onMain { current = self.np.title }
+                    if current == t {
+                        onMain { if self.np.liked == true { self.toggleLike() } }
+                        Thread.sleep(forTimeInterval: 1.0)
+                        var now: Bool?
+                        onMain { now = self.np.liked }
+                        note("unliked \(t): liked now=\(String(describing: now))")
+                        break
+                    }
+                    onMain { self.transport(.previous, forceNetEase: true) }
+                    Thread.sleep(forTimeInterval: 2.0)
+                }
+            }
+            onMain { if self.np.playing { self.transport(.playPause) } }
+            note("liked during demo: \(likedTitle ?? "none")\ndemo end")
+            try? "done".write(to: dir.appendingPathComponent("demo-region.txt"), atomically: true, encoding: .utf8)
+        }
+    }
 }
 
 // `PlayCard --snapshot out.png [--popup]` renders the card (or the Dock popup) with

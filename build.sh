@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "${0:A:h}"
 
-VERSION=1.0.0
+VERSION=1.0.1
 ROOT=$PWD
 ADAPTER=$ROOT/vendor/mediaremote-adapter
 OUT=$ROOT/build

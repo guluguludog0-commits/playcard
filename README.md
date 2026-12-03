@@ -4,6 +4,11 @@
 A desktop now-playing card and a Dock-hover mini player for NetEase Cloud Music on macOS.
 
 <p align="center">
+  <img src="docs/demo.gif" width="800" alt="PlayCard 演示：桌面卡片切歌、红心、播放模式、拖动进度，以及程序坞悬停迷你播放器">
+</p>
+<p align="center"><sub>32 秒演示 · <a href="https://github.com/guluguludog0-commits/playcard/releases/latest">高清 MP4 在 Releases 里</a> · 32-second demo, full-quality MP4 in Releases</sub></p>
+
+<p align="center">
   <img src="docs/card.png" width="520" alt="PlayCard 桌面卡片">
   &nbsp;
   <img src="docs/popup.png" width="230" alt="程序坞悬停迷你播放器">
@@ -76,6 +81,7 @@ cd playcard
 ```
 
 - `./build.sh` 只编译到 `build/PlayCard.app`；`./build.sh --release` 生成通用版 zip。
+- 演示动图：`PlayCard` 运行时有一个"自动演示"模式（隐藏其他窗口、移动鼠标依次操作卡片和程序坞弹窗，结束后全部恢复），配合 `screencapture -v` 录制。触发方式见源码里的 `runDemo()`。
 - 第一次编译时会在 `signing/` 里生成一张**只在本机使用的自签名证书**（放在单独的钥匙串文件里，不碰登录钥匙串，也不会提交到 git）。这样重新编译后，辅助功能授权不会失效。删掉 `signing/` 就能撤销。
 - 截图是 `PlayCard --snapshot out.png [--popup]` 用示例数据渲染出来的。
 
@@ -144,7 +150,7 @@ cd playcard
 ./build.sh --install
 ```
 
-The first build creates a self-signed certificate in `signing/` (its own keychain file, never committed) so macOS keeps the Accessibility permission across rebuilds. `./build.sh --release` produces a universal, ad-hoc signed zip.
+The first build creates a self-signed certificate in `signing/` (its own keychain file, never committed) so macOS keeps the Accessibility permission across rebuilds. `./build.sh --release` produces a universal, ad-hoc signed zip. The demo GIF was recorded with a built-in scripted demo mode (`runDemo()` in the source) and `screencapture -v`.
 
 ### How it works
 

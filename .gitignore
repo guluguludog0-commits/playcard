@@ -8,3 +8,6 @@ vendor/
 signing/
 
 .DS_Store
+
+# Local demo recordings
+demo-video/
